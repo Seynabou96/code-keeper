@@ -1,0 +1,76 @@
+---
+- name: Sync all repos to GitLab
+  hosts: localhost
+  gather_facts: false
+
+  vars:
+    gitlab_token: "{{ lookup('env', 'GITLAB_TOKEN_ADMIN') }}"
+    gitlab_host: "192.168.56.11"
+    base_path: "{{ playbook_dir }}/.."
+    git_user_name: "root"
+    git_user_email: "root@example.local"
+
+    repos:
+      - name: inventory-app
+        src: "srcs/crud-master/inventory-app"
+      - name: billing-app
+        src: "srcs/crud-master/billing-app"
+      - name: api-gateway
+        src: "srcs/crud-master/api-gateway"
+      - name: cloud-design-infra
+        src: "srcs/cloud-design-infra/cloud-design"
+
+  tasks:
+    - name: Fail if admin token is not set
+      ansible.builtin.fail:
+        msg: "GITLAB_TOKEN_ADMIN not set"
+      when: gitlab_token | length == 0
+
+    - name: Clean local repo directories for fresh sync
+      ansible.builtin.file:
+        path: "{{ base_path }}/.repos/{{ item.name }}"
+        state: absent
+      loop: "{{ repos }}"
+
+    - name: Ensure local repo directories exist
+      ansible.builtin.file:
+        path: "{{ base_path }}/.repos/{{ item.name }}"
+        state: directory
+        mode: '0755'
+      loop: "{{ repos }}"
+
+    - name: Init git and set remote
+      ansible.builtin.shell: |
+        set -e
+        cd {{ base_path }}/.repos/{{ item.name }}
+        git init -b main
+        git remote add origin http://root:{{ gitlab_token }}@{{ gitlab_host }}/root/{{ item.name }}.git
+        git config user.name "{{ git_user_name }}"
+        git config user.email "{{ git_user_email }}"
+      loop: "{{ repos }}"
+
+    - name: Sync source code into local repo
+      ansible.builtin.copy:
+        src: "{{ base_path }}/{{ item.src }}/"
+        dest: "{{ base_path }}/.repos/{{ item.name }}/"
+        mode: preserve
+      loop: "{{ repos }}"
+
+    - name: Commit and push to GitLab
+      ansible.builtin.shell: |
+        set -e
+        cd {{ base_path }}/.repos/{{ item.name }}
+        git add .
+        git diff --cached --quiet && echo "Nothing to commit" && exit 0
+        git commit -m "chore: sync {{ item.name }} via Ansible"
+        git push origin main --force
+      loop: "{{ repos }}"
+      register: push_result
+
+    - name: Show push results
+      ansible.builtin.debug:
+        msg: "{{ item.stdout_lines }}"
+      loop: "{{ push_result.results }}"
+      loop_control:
+        label: "{{ item.item.name }}"
+      when: item.stdout_lines is defined

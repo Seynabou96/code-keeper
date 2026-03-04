@@ -1,0 +1,295 @@
+stages:
+  - init
+  - validate
+  - plan
+  - apply_staging
+  - approve_production
+  - apply_production
+  - destroy
+
+variables:
+  TF_ROOT: "environments"
+  TF_IN_AUTOMATION: "true"
+  TF_INPUT: "false"
+
+default:
+  tags:
+    - shell
+    - terraform
+
+before_script:
+  - terraform -version
+  - 'echo "AWS Region: ${AWS_DEFAULT_REGION}"'
+
+# ============================================================
+# STAGING
+# ============================================================
+
+init_staging:
+  stage: init
+  script:
+    - cd ${TF_ROOT}/staging
+    - terraform init -input=false -reconfigure
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "main" && $CI_COMMIT_REF_PROTECTED == "true"'
+
+validate_staging:
+  stage: validate
+  script:
+    - cd ${TF_ROOT}/staging
+    - terraform init -input=false -reconfigure
+    - terraform validate
+    - terraform fmt -check || echo "⚠️ Formatage à corriger (lance 'terraform fmt')"
+  needs: ["init_staging"]
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "main" && $CI_COMMIT_REF_PROTECTED == "true"'
+
+plan_staging:
+  stage: plan
+  script:
+    - cd ${TF_ROOT}/staging
+    - terraform init -input=false -reconfigure
+    - terraform plan -input=false -var-file=staging.tfvars
+  needs: ["validate_staging"]
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "main" && $CI_COMMIT_REF_PROTECTED == "true"'
+
+approve_staging:
+  stage: apply_staging
+  script:
+    - echo "Manual approval required to apply to STAGING"
+  when: manual
+  allow_failure: false
+  needs: ["plan_staging"]
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "main" && $CI_COMMIT_REF_PROTECTED == "true"'
+
+apply_staging:
+  stage: apply_staging
+  script:
+    - cd ${TF_ROOT}/staging
+    - terraform init -input=false -reconfigure
+    - terraform plan -input=false -var-file=staging.tfvars -out=fresh-tfplan
+    - terraform apply -input=false -auto-approve fresh-tfplan
+    - ./scripts/update-dns.sh
+  needs:
+    - plan_staging
+    - approve_staging
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "main" && $CI_COMMIT_REF_PROTECTED == "true"'
+
+# ============================================================
+# PRODUCTION
+# ============================================================
+
+init_production:
+  stage: init
+  script:
+    - cd ${TF_ROOT}/production
+    - terraform init -input=false -reconfigure
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "main" && $CI_COMMIT_REF_PROTECTED == "true"'
+
+validate_production:
+  stage: validate
+  script:
+    - cd ${TF_ROOT}/production
+    - terraform init -input=false -reconfigure
+    - terraform validate
+    - terraform fmt -check || echo "⚠️ Formatage à corriger (lance 'terraform fmt')"
+  needs: ["init_production"]
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "main" && $CI_COMMIT_REF_PROTECTED == "true"'
+
+plan_production:
+  stage: plan
+  script:
+    - cd ${TF_ROOT}/production
+    - terraform init -input=false -reconfigure
+    - terraform plan -input=false -var-file=production.tfvars
+  needs: ["validate_production"]
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "main" && $CI_COMMIT_REF_PROTECTED == "true"'
+
+approve_production:
+  stage: approve_production
+  script:
+    - echo "Manual approval required to apply to PRODUCTION"
+  when: manual
+  allow_failure: false
+  needs:
+    - plan_production
+    - apply_staging
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "main" && $CI_COMMIT_REF_PROTECTED == "true"'
+
+apply_production:
+  stage: apply_production
+  script:
+    - cd ${TF_ROOT}/production
+    - terraform init -input=false -reconfigure
+    - terraform plan -input=false -var-file=production.tfvars -out=fresh-tfplan
+    - terraform apply -input=false -auto-approve fresh-tfplan
+    - ./scripts/update-dns.sh
+  needs:
+    - plan_production
+    - approve_production
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "main" && $CI_COMMIT_REF_PROTECTED == "true"'
+
+# ============================================================
+# DESTROY (manuel, urgence uniquement)
+# ============================================================
+
+destroy_staging:
+  stage: destroy
+  needs: ["apply_staging"]
+  script:
+
+    # 1. Désactiver la protection scale-in
+    - |
+      INSTANCES=$(aws autoscaling describe-auto-scaling-groups \
+        --auto-scaling-group-names "ecs-asg-staging" \
+        --query "AutoScalingGroups[0].Instances[*].InstanceId" \
+        --output text --region ${AWS_DEFAULT_REGION} 2>/dev/null || echo "")
+      if [ -n "$INSTANCES" ]; then
+        echo "Removing scale-in protection on instances: $INSTANCES"
+        aws autoscaling set-instance-protection \
+          --auto-scaling-group-name "ecs-asg-staging" \
+          --instance-ids $INSTANCES \
+          --no-protected-from-scale-in \
+          --region ${AWS_DEFAULT_REGION} || true
+      fi
+
+    # 2. Scaler l'ASG à 0
+    - |
+      aws autoscaling update-auto-scaling-group \
+        --auto-scaling-group-name "ecs-asg-staging" \
+        --min-size 0 --max-size 0 --desired-capacity 0 \
+        --region ${AWS_DEFAULT_REGION} || true
+
+    # 3. Forcer desired_count=0 sur tous les services ECS
+    - |
+      SERVICES=$(aws ecs list-services \
+        --cluster cloud-design-cluster-staging \
+        --query 'serviceArns[*]' \
+        --output text --region ${AWS_DEFAULT_REGION} 2>/dev/null || echo "")
+      for SERVICE in $SERVICES; do
+        SERVICE_NAME=$(basename $SERVICE)
+        aws ecs update-service \
+          --cluster cloud-design-cluster-staging \
+          --service "$SERVICE_NAME" \
+          --desired-count 0 \
+          --region ${AWS_DEFAULT_REGION} || true
+      done
+
+    # 4. Attendre que toutes les tasks ECS soient stoppées
+    - |
+      for i in $(seq 1 24); do
+        RUNNING=$(aws ecs list-tasks \
+          --cluster cloud-design-cluster-staging \
+          --desired-status RUNNING \
+          --query 'taskArns' \
+          --output text --region ${AWS_DEFAULT_REGION} 2>/dev/null || echo "")
+        if [ -z "$RUNNING" ]; then echo "✓ All tasks stopped"; break; fi
+        echo "Tasks still running, waiting 15s... ($i/24)"
+        sleep 15
+      done
+
+    # 5. Attendre que les instances EC2 soient terminées
+    - |
+      for i in $(seq 1 24); do
+        INSTANCES=$(aws autoscaling describe-auto-scaling-groups \
+          --auto-scaling-group-names "ecs-asg-staging" \
+          --query "AutoScalingGroups[0].Instances[*].InstanceId" \
+          --output text --region ${AWS_DEFAULT_REGION} 2>/dev/null || echo "")
+        if [ -z "$INSTANCES" ]; then echo "✓ All instances terminated"; break; fi
+        echo "Instances still running, waiting 15s... ($i/24)"
+        sleep 15
+      done
+
+    # 6. Terraform destroy
+    - cd ${TF_ROOT}/staging
+    - terraform init -input=false -reconfigure
+    - terraform destroy -input=false -auto-approve -var-file=staging.tfvars
+
+  when: manual
+  allow_failure: false
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "main" && $CI_COMMIT_REF_PROTECTED == "true"'
+
+destroy_production:
+  stage: destroy
+  needs: ["apply_production"]
+  script:
+
+    # 1. Désactiver la protection scale-in
+    - |
+      INSTANCES=$(aws autoscaling describe-auto-scaling-groups \
+        --auto-scaling-group-names "ecs-asg-prod" \
+        --query "AutoScalingGroups[0].Instances[*].InstanceId" \
+        --output text --region ${AWS_DEFAULT_REGION} 2>/dev/null || echo "")
+      if [ -n "$INSTANCES" ]; then
+        aws autoscaling set-instance-protection \
+          --auto-scaling-group-name "ecs-asg-prod" \
+          --instance-ids $INSTANCES \
+          --no-protected-from-scale-in \
+          --region ${AWS_DEFAULT_REGION} || true
+      fi
+
+    # 2. Scaler l'ASG à 0
+    - |
+      aws autoscaling update-auto-scaling-group \
+        --auto-scaling-group-name "ecs-asg-prod" \
+        --min-size 0 --max-size 0 --desired-capacity 0 \
+        --region ${AWS_DEFAULT_REGION} || true
+
+    # 3. Forcer desired_count=0 sur tous les services ECS
+    - |
+      SERVICES=$(aws ecs list-services \
+        --cluster cloud-design-cluster-prod \
+        --query 'serviceArns[*]' \
+        --output text --region ${AWS_DEFAULT_REGION} 2>/dev/null || echo "")
+      for SERVICE in $SERVICES; do
+        SERVICE_NAME=$(basename $SERVICE)
+        aws ecs update-service \
+          --cluster cloud-design-cluster-prod \
+          --service "$SERVICE_NAME" \
+          --desired-count 0 \
+          --region ${AWS_DEFAULT_REGION} || true
+      done
+
+    # 4. Attendre que toutes les tasks ECS soient stoppées
+    - |
+      for i in $(seq 1 24); do
+        RUNNING=$(aws ecs list-tasks \
+          --cluster cloud-design-cluster-prod \
+          --desired-status RUNNING \
+          --query 'taskArns' \
+          --output text --region ${AWS_DEFAULT_REGION} 2>/dev/null || echo "")
+        if [ -z "$RUNNING" ]; then echo "✓ All tasks stopped"; break; fi
+        echo "Tasks still running, waiting 15s... ($i/24)"
+        sleep 15
+      done
+
+    # 5. Attendre que les instances EC2 soient terminées
+    - |
+      for i in $(seq 1 24); do
+        INSTANCES=$(aws autoscaling describe-auto-scaling-groups \
+          --auto-scaling-group-names "ecs-asg-prod" \
+          --query "AutoScalingGroups[0].Instances[*].InstanceId" \
+          --output text --region ${AWS_DEFAULT_REGION} 2>/dev/null || echo "")
+        if [ -z "$INSTANCES" ]; then echo "✓ All instances terminated"; break; fi
+        echo "Instances still running, waiting 15s... ($i/24)"
+        sleep 15
+      done
+
+    # 6. Terraform destroy
+    - cd ${TF_ROOT}/production
+    - terraform init -input=false -reconfigure
+    - terraform destroy -input=false -auto-approve -var-file=production.tfvars
+
+  when: manual
+  allow_failure: false
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "main" && $CI_COMMIT_REF_PROTECTED == "true"'

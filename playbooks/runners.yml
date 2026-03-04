@@ -1,0 +1,334 @@
+---
+- name: Install and register GitLab runners
+  hosts: gitlab-server
+  become: true
+
+  vars:
+    gitlab_url: "http://192.168.56.11"
+    shell_runner_token: "{{ lookup('env', 'SHELL_RUNNER_TOKEN') | default('', true) }}"
+    docker_runner_token: "{{ lookup('env', 'DOCKER_RUNNER_TOKEN') | default('', true) }}"
+    terraform_version: "1.10.0"
+
+  handlers:
+    - name: restart gitlab-runner
+      service:
+        name: gitlab-runner
+        state: restarted
+
+  tasks:
+    # === VÉRIFICATION DES TOKENS ===
+    - name: Fail if shell runner token is not set
+      ansible.builtin.fail:
+        msg: "SHELL_RUNNER_TOKEN est vide - utilisez -e 'shell_runner_token=ton_token'"
+      when: shell_runner_token | length == 0
+
+    - name: Fail if docker runner token is not set
+      ansible.builtin.fail:
+        msg: "DOCKER_RUNNER_TOKEN est vide - utilisez -e 'docker_runner_token=ton_token'"
+      when: docker_runner_token | length == 0
+
+    # === DEPENDENCIES ===
+    - name: Install dependencies
+      apt:
+        name:
+          - curl
+          - ca-certificates
+          - gnupg
+          - lsb-release
+          - unzip
+          - dnsutils
+          - wget
+          - python3-pip
+          - python3-dev
+        state: present
+        update_cache: true
+
+    # === AWS CLI v2 ===
+    - name: Check if AWS CLI v2 is already installed
+      command: aws --version
+      register: aws_check
+      changed_when: false
+      failed_when: false
+
+    - name: Download AWS CLI v2
+      get_url:
+        url: "https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip"
+        dest: /tmp/awscliv2.zip
+        mode: '0644'
+        timeout: 60
+      when: aws_check.rc != 0
+
+    - name: Unzip AWS CLI v2
+      unarchive:
+        src: /tmp/awscliv2.zip
+        dest: /tmp/
+        remote_src: true
+      when: aws_check.rc != 0
+
+    - name: Install AWS CLI v2
+      command: /tmp/aws/install --update
+      when: aws_check.rc != 0
+
+    - name: Clean up AWS CLI install files
+      file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - /tmp/awscliv2.zip
+        - /tmp/aws
+      when: aws_check.rc != 0
+
+    - name: Verify AWS CLI installation
+      command: aws --version
+      register: aws_version
+      changed_when: false
+
+    - name: Show AWS CLI version
+      debug:
+        var: aws_version.stdout
+
+    # === DOCKER ===
+    - name: Install Docker
+      apt:
+        name: docker.io
+        state: present
+
+    - name: Enable and start Docker
+      systemd:
+        name: docker
+        state: started
+        enabled: true
+
+    - name: Add gitlab-runner user to docker group
+      user:
+        name: gitlab-runner
+        groups: docker
+        append: true
+
+    # === GITLAB RUNNER REPOSITORY ===
+    - name: Download GitLab Runner GPG key
+      shell: |
+        curl -fsSL https://packages.gitlab.com/gpg.key | \
+        gpg --dearmor -o /usr/share/keyrings/gitlab-runner.gpg
+      args:
+        creates: /usr/share/keyrings/gitlab-runner.gpg
+
+    - name: Add GitLab Runner repository
+      apt_repository:
+        repo: >
+          deb [signed-by=/usr/share/keyrings/gitlab-runner.gpg]
+          https://packages.gitlab.com/runner/gitlab-runner/ubuntu/
+          {{ ansible_distribution_release }} main
+        state: present
+        filename: gitlab-runner
+
+    - name: Install GitLab Runner
+      apt:
+        name: gitlab-runner
+        state: present
+        update_cache: true
+
+    # === SHELL FIX COMPLET ===
+    - name: Set bash as default shell for gitlab-runner user
+      ansible.builtin.user:
+        name: gitlab-runner
+        shell: /bin/bash
+
+    - name: Create safe .bash_profile for gitlab-runner
+      ansible.builtin.copy:
+        dest: /home/gitlab-runner/.bash_profile
+        owner: gitlab-runner
+        group: gitlab-runner
+        mode: '0644'
+        content: |
+          # Safe profile for GitLab Runner
+          export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+          export HOME=/home/gitlab-runner
+        force: yes
+
+    - name: Create empty .bashrc for gitlab-runner
+      ansible.builtin.copy:
+        dest: /home/gitlab-runner/.bashrc
+        owner: gitlab-runner
+        group: gitlab-runner
+        mode: '0644'
+        content: ""
+        force: yes
+
+    - name: Create empty .bash_logout for gitlab-runner
+      ansible.builtin.copy:
+        dest: /home/gitlab-runner/.bash_logout
+        owner: gitlab-runner
+        group: gitlab-runner
+        mode: '0644'
+        content: ""
+        force: yes
+
+    # === TERRAFORM ===
+    - name: Check DNS resolution
+      command: dig +short releases.hashicorp.com
+      register: dns_check
+      changed_when: false
+      failed_when: dns_check.stdout | length == 0
+
+    - name: Download Terraform {{ terraform_version }}
+      get_url:
+        url: "https://releases.hashicorp.com/terraform/{{ terraform_version }}/terraform_{{ terraform_version }}_linux_amd64.zip"
+        dest: /tmp/terraform.zip
+        mode: '0644'
+        timeout: 30
+      register: download_result
+      retries: 3
+      delay: 5
+      until: download_result is success
+
+    - name: Install Terraform
+      unarchive:
+        src: /tmp/terraform.zip
+        dest: /usr/local/bin/
+        remote_src: true
+        mode: '0755'
+        owner: root
+        group: root
+
+    - name: Clean up terraform zip
+      file:
+        path: /tmp/terraform.zip
+        state: absent
+
+    - name: Verify Terraform installation
+      command: terraform version
+      register: tf_version
+      changed_when: false
+
+    - name: Show Terraform version
+      debug:
+        var: tf_version.stdout
+
+    - name: Verify terraform accessible by gitlab-runner
+      command: sudo -u gitlab-runner -i terraform version
+      register: terraform_verify
+      changed_when: false
+      failed_when: false
+
+    - name: Show terraform verification
+      debug:
+        msg: "Terraform for gitlab-runner: {{ '✅ OK' if terraform_verify.rc == 0 else '❌ FAILED' }}"
+
+    # === REGISTER SHELL RUNNER ===
+    - name: Check if shell runner is already registered
+      stat:
+        path: /etc/gitlab-runner/config-shell.done
+      register: shell_runner_done
+
+    - name: Register shell runner
+      command: >
+        gitlab-runner register
+        --non-interactive
+        --url {{ gitlab_url }}
+        --token {{ shell_runner_token }}
+        --executor shell
+        --name gitlab-server-shell-runner
+      when: not shell_runner_done.stat.exists
+      register: shell_register_result
+      failed_when:
+        - shell_register_result.rc != 0
+        - "'already exists' not in shell_register_result.stderr"
+
+    - name: Mark shell runner as registered
+      file:
+        path: /etc/gitlab-runner/config-shell.done
+        state: touch
+      when: not shell_runner_done.stat.exists
+
+    # === REGISTER DOCKER RUNNER ===
+    - name: Check if docker runner is already registered
+      stat:
+        path: /etc/gitlab-runner/config-docker.done
+      register: docker_runner_done
+
+    - name: Register docker runner
+      command: >
+        gitlab-runner register
+        --non-interactive
+        --url {{ gitlab_url }}
+        --token {{ docker_runner_token }}
+        --executor docker
+        --docker-image docker:24.0.5
+        --name gitlab-server-docker-runner
+      when: not docker_runner_done.stat.exists
+      register: docker_register_result
+      failed_when:
+        - docker_register_result.rc != 0
+        - "'already exists' not in docker_register_result.stderr"
+
+    - name: Mark docker runner as registered
+      file:
+        path: /etc/gitlab-runner/config-docker.done
+        state: touch
+      when: not docker_runner_done.stat.exists
+
+    # === CONFIG TOML ===
+    - name: Set concurrent to 4
+      ansible.builtin.lineinfile:
+        path: /etc/gitlab-runner/config.toml
+        regexp: '^concurrent = '
+        line: 'concurrent = 4'
+      notify: restart gitlab-runner
+
+    - name: Ensure shell = bash is set (remove duplicates first)
+      ansible.builtin.shell: |
+        # Supprimer toutes les lignes shell = "bash" existantes
+        sed -i '/^\s*shell = "bash"/d' /etc/gitlab-runner/config.toml
+        # Insérer après executor = "shell"
+        sed -i '/executor = "shell"/a\  shell = "bash"' /etc/gitlab-runner/config.toml
+      notify: restart gitlab-runner
+
+    - name: Ensure docker runner is privileged
+      lineinfile:
+        path: /etc/gitlab-runner/config.toml
+        regexp: '^\s*privileged = '
+        line: '    privileged = true'
+      notify: restart gitlab-runner
+
+    - name: Ensure docker runner has required volumes
+      lineinfile:
+        path: /etc/gitlab-runner/config.toml
+        regexp: '^\s*volumes = '
+        line: '    volumes = ["/certs/client", "/cache"]'
+      notify: restart gitlab-runner
+
+    # === VÉRIFICATION FINALE ===
+    - name: Ensure gitlab-runner service is running
+      systemd:
+        name: gitlab-runner
+        state: started
+        enabled: true
+
+    - name: Show gitlab-runner status
+      command: gitlab-runner status
+      register: runner_status
+      changed_when: false
+
+    - name: Display runner status
+      debug:
+        var: runner_status.stdout
+
+    - name: List registered runners
+      command: gitlab-runner list
+      register: runner_list
+      changed_when: false
+
+    - name: Display registered runners
+      debug:
+        var: runner_list.stderr_lines
+
+    - name: Verify AWS CLI accessible by gitlab-runner
+      command: sudo -u gitlab-runner -i aws --version
+      register: aws_runner_verify
+      changed_when: false
+      failed_when: false
+
+    - name: Show AWS CLI verification
+      debug:
+        msg: "AWS CLI for gitlab-runner: {{ '✅ OK' if aws_runner_verify.rc == 0 else '❌ FAILED - aws not in PATH' }}"

@@ -1,0 +1,207 @@
+
+- name: Install and configure GitLab CE
+  hosts: gitlab-server
+  become: true
+
+  vars:
+    gitlab_external_url: "http://192.168.56.11"
+    swap_path: "/swapfile"
+    swap_size: "2G"
+
+  handlers:
+    - name: reconfigure gitlab
+      command: gitlab-ctl reconfigure
+      notify: wait for gitlab
+
+    - name: wait for gitlab
+      uri:
+        url: "{{ gitlab_external_url }}/users/sign_in"
+        status_code: 200
+      register: result
+      until: result.status == 200
+      retries: 24
+      delay: 15
+
+  tasks:
+    # === DEPENDENCIES ===
+    - name: Install dependencies
+      apt:
+        name:
+          - curl
+          - ca-certificates
+          - gnupg
+          - lsb-release
+          - openssh-server
+          - postfix
+        state: present
+        update_cache: true
+
+    # === SWAP ===
+    - name: Check if swap file exists
+      stat:
+        path: "{{ swap_path }}"
+      register: swap_file
+
+    - name: Create swap file
+      command: fallocate -l {{ swap_size }} {{ swap_path }}
+      when: not swap_file.stat.exists
+
+    - name: Set swap file permissions
+      file:
+        path: "{{ swap_path }}"
+        mode: '0600'
+      when: not swap_file.stat.exists
+
+    - name: Format swap
+      command: mkswap {{ swap_path }}
+      when: not swap_file.stat.exists
+
+    - name: Enable swap
+      command: swapon {{ swap_path }}
+      when: not swap_file.stat.exists
+
+    - name: Persist swap in fstab
+      lineinfile:
+        path: /etc/fstab
+        regexp: '^{{ swap_path }}'
+        line: '{{ swap_path }} none swap sw 0 0'
+
+    # === GITLAB REPOSITORY (méthode moderne Ubuntu 22.04) ===
+    - name: Create keyrings directory
+      file:
+        path: /usr/share/keyrings
+        state: directory
+        mode: '0755'
+
+    - name: Download GitLab GPG key
+      shell: |
+        curl -fsSL https://packages.gitlab.com/gpg.key | \
+        gpg --dearmor -o /usr/share/keyrings/gitlab.gpg
+      args:
+        creates: /usr/share/keyrings/gitlab.gpg
+
+    - name: Add GitLab repository
+      apt_repository:
+        repo: >
+          deb [signed-by=/usr/share/keyrings/gitlab.gpg]
+          https://packages.gitlab.com/gitlab/gitlab-ce/ubuntu/
+          {{ ansible_distribution_release }} main
+        state: present
+        filename: gitlab-ce
+
+    # === INSTALLATION ===
+    - name: Install GitLab CE
+      apt:
+        name: gitlab-ce
+        state: present
+        update_cache: true
+
+    # === CONFIGURATION : AUTHENTIFICATION ===
+    - name: Set external URL
+      lineinfile:
+        path: /etc/gitlab/gitlab.rb
+        regexp: '^external_url'
+        line: 'external_url "{{ gitlab_external_url }}"'
+      notify: reconfigure gitlab
+
+    - name: Disable public sign up
+      lineinfile:
+        path: /etc/gitlab/gitlab.rb
+        regexp: '^gitlab_rails\[.gitlab_signup_enabled.\]'
+        line: 'gitlab_rails["gitlab_signup_enabled"] = false'
+      notify: reconfigure gitlab
+
+    - name: Require admin approval for new users
+      lineinfile:
+        path: /etc/gitlab/gitlab.rb
+        regexp: '^gitlab_rails\[.require_admin_approval_after_user_signup.\]'
+        line: 'gitlab_rails["require_admin_approval_after_user_signup"] = true'
+      notify: reconfigure gitlab
+
+    - name: Set minimum password length
+      lineinfile:
+        path: /etc/gitlab/gitlab.rb
+        regexp: '^gitlab_rails\[.password_minimum_length.\]'
+        line: 'gitlab_rails["password_minimum_length"] = 12'
+      notify: reconfigure gitlab
+
+    - name: Set session timeout (12h)
+      lineinfile:
+        path: /etc/gitlab/gitlab.rb
+        regexp: '^gitlab_rails\[.session_expire_delay.\]'
+        line: 'gitlab_rails["session_expire_delay"] = 720'
+      notify: reconfigure gitlab
+
+    # === CONFIGURATION : CI/CD SETTINGS ===
+    - name: Set artifact expiration (30 days)
+      lineinfile:
+        path: /etc/gitlab/gitlab.rb
+        regexp: '^gitlab_rails\[.artifacts_default_expire_in.\]'
+        line: 'gitlab_rails["artifacts_default_expire_in"] = "30 days"'
+      notify: reconfigure gitlab
+
+    - name: Set max artifact size (100MB)
+      lineinfile:
+        path: /etc/gitlab/gitlab.rb
+        regexp: '^gitlab_rails\[.max_artifacts_size.\]'
+        line: 'gitlab_rails["max_artifacts_size"] = 100'
+      notify: reconfigure gitlab
+
+    - name: Set runner registration timeout
+      lineinfile:
+        path: /etc/gitlab/gitlab.rb
+        regexp: '^gitlab_rails\[.runner_registration_token_prefix.\]'
+        line: 'gitlab_rails["runner_registration_expiration_token"] = 3600'
+      notify: reconfigure gitlab
+
+    - name: Enable shared runners for new projects
+      lineinfile:
+        path: /etc/gitlab/gitlab.rb
+        regexp: '^gitlab_rails\[.shared_runners_enabled.\]'
+        line: 'gitlab_rails["shared_runners_enabled"] = true'
+      notify: reconfigure gitlab
+
+    # === CONFIGURATION : PROJECT SETTINGS ===
+    - name: Set default branch name to main
+      lineinfile:
+        path: /etc/gitlab/gitlab.rb
+        regexp: '^gitlab_rails\[.default_branch_name.\]'
+        line: 'gitlab_rails["default_branch_name"] = "main"'
+      notify: reconfigure gitlab
+
+    - name: Disable public repos by default
+      lineinfile:
+        path: /etc/gitlab/gitlab.rb
+        regexp: '^gitlab_rails\[.default_project_visibility.\]'
+        line: 'gitlab_rails["default_project_visibility"] = "private"'
+      notify: reconfigure gitlab
+
+    - name: Disable auto devops by default
+      lineinfile:
+        path: /etc/gitlab/gitlab.rb
+        regexp: '^gitlab_rails\[.auto_devops_enabled.\]'
+        line: 'gitlab_rails["auto_devops_enabled"] = false'
+      notify: reconfigure gitlab
+
+    # === VÉRIFICATION FINALE ===
+    - name: Ensure GitLab services are running
+      command: gitlab-ctl status
+      register: gitlab_status
+      changed_when: false
+
+    - name: Show GitLab status
+      debug:
+        var: gitlab_status.stdout_lines
+
+    - name: Get initial root password
+      command: cat /etc/gitlab/initial_root_password
+      register: root_password
+      changed_when: false
+      failed_when: false
+
+    - name: Show root password location
+      debug:
+        msg: >
+          GitLab est prêt sur {{ gitlab_external_url }}
+          Mot de passe root initial :
+          {{ root_password.stdout | default('Déjà changé ou fichier supprimé') }}

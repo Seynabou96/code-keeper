@@ -1,0 +1,49 @@
+- name: Configure protected branches for all projects
+  hosts: localhost
+  gather_facts: false
+
+  vars:
+    gitlab_url: "http://192.168.56.11"
+    gitlab_token: "{{ lookup('env', 'GITLAB_TOKEN_ADMIN') }}"
+
+    projects:
+      - "root/inventory-app"
+      - "root/billing-app"
+      - "root/api-gateway"
+      - "root/cloud-design-infra"
+
+  tasks:
+    - name: Fail if admin token is not set
+      ansible.builtin.fail:
+        msg: "GITLAB_TOKEN_ADMIN not set"
+      when: gitlab_token | length == 0
+
+    - name: Protect main branch on all projects
+      community.general.gitlab_protected_branch:
+        api_url: "{{ gitlab_url }}"
+        api_token: "{{ gitlab_token }}"
+        validate_certs: false
+        project: "{{ item }}"
+        name: "main"
+        push_access_level: maintainer
+        merge_access_levels: developer
+        allow_force_push: false
+        state: present
+      loop: "{{ projects }}"
+
+    - name: Verify protected branches via API
+      ansible.builtin.uri:
+        url: "{{ gitlab_url }}/api/v4/projects/{{ item | replace('/', '%2F') }}/protected_branches"
+        method: GET
+        headers:
+          PRIVATE-TOKEN: "{{ gitlab_token }}"
+        status_code: 200
+      register: branch_check
+      loop: "{{ projects }}"
+
+    - name: Show protected branches status
+      ansible.builtin.debug:
+        msg: "{{ item.json | map(attribute='name') | list }}"
+      loop: "{{ branch_check.results }}"
+      loop_control:
+        label: "{{ item.item }}"

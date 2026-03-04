@@ -1,5 +1,5 @@
-.gitlab-ci.yml
 .env
+.pipeline-credentials.tmp
 # ---> Terraform
 # Local .terraform directories
 **/.terraform/*
@@ -41,3 +41,9 @@ terraform.rc
 .terraform/
 
 .terraform.lock.hcl
+
+.vagrant
+
+.vscode
+
+.repos

@@ -1,0 +1,40 @@
+
+- name: Manage GitLab users
+  hosts: localhost
+  gather_facts: false
+
+  vars:
+    gitlab_url: "http://192.168.56.11"
+    gitlab_token: "{{ lookup('env', 'GITLAB_TOKEN_ADMIN') }}"
+
+    gitlab_users:
+      - username: "dev1"
+        name: "Developer One"
+        email: "dev1@example.local"
+        password: "{{ lookup('env', 'DEV1_PASSWORD') }}"
+      - username: "dev2"
+        name: "Developer Two"
+        email: "dev2@example.local"
+        password: "{{ lookup('env', 'DEV2_PASSWORD') }}"
+
+  tasks:
+    - name: Fail if required env vars are missing
+      ansible.builtin.fail:
+        msg: "Variable manquante : {{ item }}"
+      when: lookup('env', item) | length == 0
+      loop:
+        - GITLAB_TOKEN_ADMIN
+        - DEV1_PASSWORD
+        - DEV2_PASSWORD
+
+    - name: Ensure GitLab users exist
+      community.general.gitlab_user:
+        api_url: "{{ gitlab_url }}"
+        api_token: "{{ gitlab_token }}"
+        username: "{{ item.username }}"
+        name: "{{ item.name }}"
+        email: "{{ item.email }}"
+        password: "{{ item.password }}"
+        confirm: true
+        state: present
+      loop: "{{ gitlab_users }}"

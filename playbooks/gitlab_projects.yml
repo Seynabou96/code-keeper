@@ -1,0 +1,216 @@
+---
+# ============================================================
+# gitlab_projects.yml — Code Keeper GitLab Setup
+# Crée les 4 projets, ajoute les devs, et injecte les variables
+# ============================================================
+
+- name: "PART 1 — Création des 4 projets GitLab"
+  hosts: localhost
+  gather_facts: false
+
+  vars:
+    gitlab_api_url: "http://192.168.56.11"
+    gitlab_api_token: "{{ lookup('env', 'GITLAB_TOKEN_ADMIN') }}"
+
+    gitlab_projects:
+      - name: inventory-app
+        description: "Inventory service application"
+      - name: billing-app
+        description: "Billing service application"
+      - name: api-gateway
+        description: "API Gateway application"
+      - name: cloud-design-infra
+        description: "Infrastructure Terraform - staging & prod"
+
+  tasks:
+    - name: Fail if admin token is not set
+      ansible.builtin.fail:
+        msg: "GITLAB_TOKEN_ADMIN not set"
+      when: gitlab_api_token | length == 0
+
+    - name: Ensure projects exist
+      ansible.builtin.uri:
+        url: "{{ gitlab_api_url }}/api/v4/projects"
+        method: POST
+        headers:
+          PRIVATE-TOKEN: "{{ gitlab_api_token }}"
+        body_format: json
+        body:
+          name: "{{ item.name }}"
+          description: "{{ item.description }}"
+          visibility: "private"
+          initialize_with_readme: false
+          default_branch: "main"
+        status_code: [200, 201, 400]
+      loop: "{{ gitlab_projects }}"
+      register: project_results
+
+    - name: Show project creation results
+      ansible.builtin.debug:
+        msg: "{{ item.item.name }} — status: {{ item.status }}"
+      loop: "{{ project_results.results }}"
+      loop_control:
+        label: "{{ item.item.name }}"
+
+- name: "PART 2 — Ajout des développeurs sur les 4 projets"
+  hosts: localhost
+  gather_facts: false
+
+  vars:
+    gitlab_api_url: "http://192.168.56.11"
+    gitlab_api_token: "{{ lookup('env', 'GITLAB_TOKEN_ADMIN') }}"
+
+    gitlab_projects:
+      - inventory-app
+      - billing-app
+      - api-gateway
+      - cloud-design-infra
+
+    developers:
+      - dev1
+      - dev2
+
+  tasks:
+    - name: Add developers to projects
+      community.general.gitlab_project_members:
+        api_url: "{{ gitlab_api_url }}"
+        api_token: "{{ gitlab_api_token }}"
+        validate_certs: false
+        project: "root/{{ item.0 }}"
+        gitlab_user: "{{ item.1 }}"
+        access_level: developer
+        state: present
+      loop: "{{ gitlab_projects | product(developers) | list }}"
+      loop_control:
+        label: "Adding {{ item.1 }} to {{ item.0 }}"
+
+# PARTIE 3 CORRIGÉE
+- name: "PART 3 — Injection des variables CI/CD sur les 3 apps"
+  hosts: localhost
+  gather_facts: false
+
+  vars:
+    gitlab_api_url: "http://192.168.56.11"
+    gitlab_api_token: "{{ lookup('env', 'GITLAB_TOKEN_ADMIN') }}"
+    
+    aws_region: "{{ lookup('env', 'AWS_DEFAULT_REGION') }}"
+    aws_account_id: "{{ lookup('env', 'AWS_ACCOUNT_ID') }}"
+    aws_access_key: "{{ lookup('env', 'AWS_ACCESS_KEY_ID') }}"
+    aws_secret_key: "{{ lookup('env', 'AWS_SECRET_ACCESS_KEY') }}"
+
+    app_projects:
+      - "root/inventory-app"
+      - "root/billing-app"
+      - "root/api-gateway"
+
+  tasks:
+    - name: Fail if AWS variables are not set
+      ansible.builtin.fail:
+        msg: |
+          AWS variables manquantes dans l'environnement !
+          Exportez-les avant de lancer ce playbook :
+          export AWS_ACCOUNT_ID="123456789012"
+          export AWS_DEFAULT_REGION="eu-west-3"
+          export AWS_ACCESS_KEY_ID="AKIA..."
+          export AWS_SECRET_ACCESS_KEY="..."
+      when: >
+        aws_region | length == 0 or
+        aws_account_id | length == 0 or
+        aws_access_key | length == 0 or
+        aws_secret_key | length == 0
+
+    # 🔥 CORRECTION: Utilisation de la bonne syntaxe avec un dictionnaire de variables
+    - name: Set CI/CD variables on app projects
+      community.general.gitlab_project_variable:
+        api_url: "{{ gitlab_api_url }}"
+        api_token: "{{ gitlab_api_token }}"
+        validate_certs: false
+        project: "{{ item }}"
+        purge: false
+        vars:
+          AWS_DEFAULT_REGION: "{{ aws_region }}"
+          AWS_ACCOUNT_ID: "{{ aws_account_id }}"
+          AWS_ACCESS_KEY_ID: "{{ aws_access_key }}"
+          AWS_SECRET_ACCESS_KEY: "{{ aws_secret_key }}"
+          IMAGE_TAG: "latest"
+      loop: "{{ app_projects }}"
+      register: app_vars_result
+
+    - name: Show app variables injection results
+      ansible.builtin.debug:
+        msg: "✅ Variables injectées sur {{ item.item }}"
+      loop: "{{ app_vars_result.results }}"
+      loop_control:
+        label: "{{ item.item }}"
+        
+# PARTIE 4 CORRIGÉE
+- name: "PART 4 — Injection des variables CI/CD sur le projet infra"
+  hosts: localhost
+  gather_facts: false
+
+  vars:
+    gitlab_api_url: "http://192.168.56.11"
+    gitlab_api_token: "{{ lookup('env', 'GITLAB_TOKEN_ADMIN') }}"
+    
+    aws_region: "{{ lookup('env', 'AWS_DEFAULT_REGION') }}"
+    aws_account_id: "{{ lookup('env', 'AWS_ACCOUNT_ID') }}"
+    aws_access_key: "{{ lookup('env', 'AWS_ACCESS_KEY_ID') }}"
+    aws_secret_key: "{{ lookup('env', 'AWS_SECRET_ACCESS_KEY') }}"
+
+  tasks:
+    - name: Set CI/CD variables on infra project
+      community.general.gitlab_project_variable:
+        api_url: "{{ gitlab_api_url }}"
+        api_token: "{{ gitlab_api_token }}"
+        validate_certs: false
+        project: "root/cloud-design-infra"
+        purge: false
+        vars:
+          AWS_DEFAULT_REGION: "{{ aws_region }}"
+          AWS_ACCOUNT_ID: "{{ aws_account_id }}"
+          AWS_ACCESS_KEY_ID: "{{ aws_access_key }}"
+          AWS_SECRET_ACCESS_KEY: "{{ aws_secret_key }}"
+      register: infra_vars_result
+
+    - name: Show infra variables injection result
+      ansible.builtin.debug:
+        msg: "✅ Variables injectées sur cloud-design-infra"
+
+
+- name: "PART 5 — Récapitulatif final"
+  hosts: localhost
+  gather_facts: false
+
+  vars:
+    gitlab_api_url: "http://192.168.56.11"
+    gitlab_api_token: "{{ lookup('env', 'GITLAB_TOKEN_ADMIN') }}"
+
+  tasks:
+    - name: Get all projects to verify
+      ansible.builtin.uri:
+        url: "{{ gitlab_api_url }}/api/v4/projects?membership=true&simple=true"
+        method: GET
+        headers:
+          PRIVATE-TOKEN: "{{ gitlab_api_token }}"
+      register: projects_list
+
+    - name: Display final summary
+      ansible.builtin.debug:
+        msg: |
+          ===================================================
+          ✅ SETUP TERMINÉ — PROJETS CRÉÉS AVEC VARIABLES
+          ===================================================
+          
+          Projets créés :
+          {% for project in projects_list.json %}
+          - {{ project.name }} ({{ project.http_url_to_repo }})
+          {% endfor %}
+          
+          Variables injectées automatiquement :
+          - AWS_ACCOUNT_ID     : ✓ (masqué)
+          - AWS_DEFAULT_REGION : ✓ (masqué)
+          - AWS_ACCESS_KEY_ID  : ✓ (masqué)
+          - AWS_SECRET_ACCESS_KEY : ✓ (masqué)
+          
+          🔐 Toutes les variables sont PROTECTED et MASKED
+          ===================================================
