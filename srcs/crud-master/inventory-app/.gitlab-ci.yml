@@ -49,7 +49,7 @@ test_app:
   script:
     - pip install --upgrade pip
     - pip install -r app/requirements.txt pytest
-    - pytest tests/ -v
+    - pytest app/tests/ -v
   needs: ["build_app"]
   rules:
     - if: '$CI_COMMIT_BRANCH == "main" && $CI_COMMIT_REF_PROTECTED == "true"'
@@ -60,7 +60,7 @@ scan_bandit:
   script:
     - pip install bandit
     - bandit -r app/ -f json -o bandit-report.json || true
-    - bandit -r app/ || true
+    - bandit -r app/
   artifacts:
     paths:
       - bandit-report.json
@@ -97,7 +97,7 @@ containerize_inventory_app:
       done
     - docker build -t inventory-app:${IMAGE_TAG} app/
     - curl -sfL https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/install.sh | sh -s -- -b /usr/local/bin
-    - trivy image --exit-code 0 --severity HIGH,CRITICAL inventory-app:${IMAGE_TAG} || true
+    - trivy image --exit-code 1 --severity HIGH,CRITICAL --ignorefile app/.trivyignore inventory-app:${IMAGE_TAG}
     - docker tag inventory-app:${IMAGE_TAG} ${ECR_BASE}/inventory-app:${IMAGE_TAG}
     - docker tag inventory-app:${IMAGE_TAG} ${ECR_BASE}/inventory-app:latest
     - |
@@ -130,7 +130,7 @@ containerize_inventory_db:
     IMAGE_TAG: "${CI_COMMIT_SHORT_SHA}"
   script:
     - export ECR_BASE="${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_DEFAULT_REGION}.amazonaws.com"
-    - apk add --no-cache python3 py3-pip
+    - apk add --no-cache python3 py3-pip curl
     - pip install awscli --break-system-packages || pip install awscli
     - |
       for i in {1..3}; do
@@ -141,6 +141,8 @@ containerize_inventory_db:
         fi
       done
     - docker build -t inventory-database:${IMAGE_TAG} inventory-database/
+    - curl -sfL https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/install.sh | sh -s -- -b /usr/local/bin
+    - trivy image --exit-code 1 --severity HIGH,CRITICAL --ignorefile inventory-database/.trivyignore --secret-config inventory-database/trivy-secret.yaml inventory-database:${IMAGE_TAG}
     - docker tag inventory-database:${IMAGE_TAG} ${ECR_BASE}/inventory-database:${IMAGE_TAG}
     - docker tag inventory-database:${IMAGE_TAG} ${ECR_BASE}/inventory-database:latest
     - |

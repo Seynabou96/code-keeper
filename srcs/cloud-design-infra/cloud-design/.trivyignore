@@ -1,0 +1,78 @@
+# =============================================================================
+# .trivyignore — exceptions de scan Trivy CONFIG (IaC Terraform), distinctes
+# des .trivyignore par service applicatif (srcs/*/) qui ne couvrent que les
+# CVE d'images Docker.
+#
+# Usage :
+#   trivy config --severity HIGH,CRITICAL --ignorefile .trivyignore .
+#
+# RÈGLE DE DISCIPLINE (identique à celle des .trivyignore applicatifs) :
+# 1. Chaque ID Trivy ignoré a une justification en commentaire au-dessus.
+# 2. Chaque entrée a une date de revue (# revu AAAA-MM-JJ).
+# 3. Ce fichier n'ignore QUE les findings qui correspondent à un choix
+#    architectural délibéré et documenté. Un finding actionnable sans risque
+#    de rupture (ex: un flag booléen sur une ressource) est listé dans la
+#    section "NON ignorés" en bas — pas masqué ici par facilité.
+#
+# Contexte de rédaction : infra gelée (pas de compte AWS actif pour tester),
+# donc aucune modification de fichier .tf dans le cadre de ce scan. Ce fichier
+# documente l'état constaté, pas des correctifs appliqués.
+# =============================================================================
+
+# --- AWS-0104 (CRITICAL) — Security group egress 0.0.0.0/0 ---
+# Occurrences : modules/ecs-ec2/security-group.tf (tasks SG), modules/alb/main.tf,
+# modules/network/main.tf (VPC endpoints SG).
+# Choix architectural assumé : les tâches ECS ont besoin de sortie internet
+# (pull d'images ECR, appels sortants applicatifs), et restreindre l'egress
+# à des CIDR précis demanderait de lister exhaustivement les endpoints AWS
+# et dépendances externes — non fait à la conception initiale. Ce n'est PAS
+# un correctif refusé, juste un compromis non challengé faute de temps/besoin
+# à l'époque. Amélioration documentée pour une prochaine itération testable :
+# restreindre l'egress ECS aux VPC endpoints (déjà 15 en place) + ports HTTPS
+# sortants uniquement, au lieu de 0.0.0.0/0 all-ports.
+# revu 2026-07-13
+AWS-0104
+
+# --- AWS-0164 (HIGH) — Subnet public associe une IP publique ---
+# Occurrence : modules/network/main.tf (subnets publics x2).
+# Choix architectural assumé et nécessaire : ces subnets publics hébergent
+# l'ALB, qui doit être joignable depuis internet par design (c'est le point
+# d'entrée de l'architecture). Sans IP publique sur ce subnet, l'ALB
+# internet-facing ne fonctionnerait pas.
+# revu 2026-07-13
+AWS-0164
+
+# --- AWS-0053 (HIGH) — Load balancer exposé à internet ---
+# Occurrence : modules/alb/main.tf.
+# Choix architectural assumé et voulu : c'est un ALB public par design
+# (point d'entrée unique documenté dans le README, section Architecture).
+# revu 2026-07-13
+AWS-0053
+
+# =============================================================================
+# NON ignorés volontairement — code mort ou correctifs à faire, pas à masquer :
+#
+# - modules/poc-nginx/* (AWS-0028, AWS-0104, AWS-0131) : module COMMENTÉ dans
+#   environments/staging/main.tf et environments/production/main.tf (vérifié
+#   par grep le 2026-07-13) — donc jamais déployé, pas un risque actif
+#   aujourd'hui. Non supprimé du repo (aucune infra testable pour garantir
+#   qu'aucune variable/référence externe ne casse) mais le SSH 0.0.0.0/0
+#   (AWS-0107) a été corrigé le 2026-07-13 : cidr_blocks du port 22 remplacé
+#   par var.ssh_allowed_cidr, sans valeur par défaut — impossible de
+#   redéployer ce module avec SSH ouvert à tout internet par accident.
+#   Restent non corrigés (IMDSv1, disque root non chiffré) : à traiter
+#   franchement (fix ou suppression du module) dès qu'une infra testable
+#   est de nouveau disponible.
+#
+# - AWS-0028 / AWS-0130 (IMDSv2 non forcé) sur modules/ecs-ec2/capacity.tf :
+#   correctif simple (bloc metadata_options { http_tokens = "required" }) mais
+#   touche le launch template EC2 réel de l'ASG — pas modifié ici tant que
+#   l'infra n'est pas testable (risque de casser le bootstrap ECS-agent sans
+#   pouvoir vérifier). À appliquer et tester dès qu'un compte AWS est de
+#   nouveau disponible.
+#
+# - AWS-0052 (ALB ne drop pas les headers invalides) sur modules/alb/main.tf :
+#   correctif = un flag `drop_invalid_header_fields = true` sur l'aws_lb.
+#   Faible risque de rupture mais non appliqué ici pour la même raison :
+#   aucune infra testable actuellement pour valider après coup.
+# =============================================================================

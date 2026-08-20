@@ -51,7 +51,7 @@ test_app:
   script:
     - pip install --upgrade pip
     - pip install -r app/requirements.txt pytest
-    - pytest tests/ -v
+    - pytest app/tests/ -v
   needs: ["build_app"]
   rules:
     - if: '$CI_COMMIT_BRANCH == "main" && $CI_COMMIT_REF_PROTECTED == "true"'
@@ -62,7 +62,7 @@ scan_bandit:
   script:
     - pip install bandit
     - bandit -r app/ -f json -o bandit-report.json || true
-    - bandit -r app/ || true
+    - bandit -r app/
   artifacts:
     paths:
       - bandit-report.json
@@ -99,7 +99,7 @@ containerize_billing_app:
       done
     - docker build -t billing-app:${IMAGE_TAG} app/
     - curl -sfL https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/install.sh | sh -s -- -b /usr/local/bin
-    - trivy image --exit-code 0 --severity HIGH,CRITICAL billing-app:${IMAGE_TAG} || true
+    - trivy image --exit-code 1 --severity HIGH,CRITICAL --ignorefile app/.trivyignore billing-app:${IMAGE_TAG}
     - docker tag billing-app:${IMAGE_TAG} ${ECR_BASE}/billing-app:${IMAGE_TAG}
     - docker tag billing-app:${IMAGE_TAG} ${ECR_BASE}/billing-app:latest
     - |
@@ -132,7 +132,7 @@ containerize_billing_db:
     IMAGE_TAG: "${CI_COMMIT_SHORT_SHA}"
   script:
     - export ECR_BASE="${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_DEFAULT_REGION}.amazonaws.com"
-    - apk add --no-cache python3 py3-pip
+    - apk add --no-cache python3 py3-pip curl
     - pip install awscli --break-system-packages || pip install awscli
     - |
       for i in {1..3}; do
@@ -143,6 +143,13 @@ containerize_billing_db:
         fi
       done
     - docker build -t billing-database:${IMAGE_TAG} billing-database/
+    - curl -sfL https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/install.sh | sh -s -- -b /usr/local/bin
+    # Scan manquant jusqu'ici : cette image partait vers ECR sans aucune
+    # vérification. --secret-config en plus du scan CVE habituel : ce
+    # Dockerfile installe PostgreSQL, dont le paquet ssl-cert embarque un
+    # faux certificat de test (snakeoil) que Trivy détecterait comme un
+    # secret sans ce fichier — voir billing-database/trivy-secret.yaml.
+    - trivy image --exit-code 1 --severity HIGH,CRITICAL --ignorefile billing-database/.trivyignore --secret-config billing-database/trivy-secret.yaml billing-database:${IMAGE_TAG}
     - docker tag billing-database:${IMAGE_TAG} ${ECR_BASE}/billing-database:${IMAGE_TAG}
     - docker tag billing-database:${IMAGE_TAG} ${ECR_BASE}/billing-database:latest
     - |
@@ -170,7 +177,7 @@ containerize_rabbitmq:
     IMAGE_TAG: "${CI_COMMIT_SHORT_SHA}"
   script:
     - export ECR_BASE="${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_DEFAULT_REGION}.amazonaws.com"
-    - apk add --no-cache python3 py3-pip
+    - apk add --no-cache python3 py3-pip curl
     - pip install awscli --break-system-packages || pip install awscli
     - |
       for i in {1..3}; do
@@ -181,6 +188,8 @@ containerize_rabbitmq:
         fi
       done
     - docker build -t billing-rabbitmq:${IMAGE_TAG} rabbitmq/
+    - curl -sfL https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/install.sh | sh -s -- -b /usr/local/bin
+    - trivy image --exit-code 1 --severity HIGH,CRITICAL --ignorefile rabbitmq/.trivyignore billing-rabbitmq:${IMAGE_TAG}
     - docker tag billing-rabbitmq:${IMAGE_TAG} ${ECR_BASE}/billing-rabbitmq:${IMAGE_TAG}
     - docker tag billing-rabbitmq:${IMAGE_TAG} ${ECR_BASE}/billing-rabbitmq:latest
     - |

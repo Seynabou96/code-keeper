@@ -91,8 +91,8 @@ Code Push to main (protected branch only)
             │
             ▼
     ┌───────────────┐
-    │     SCAN      │  Bandit (SAST) + Trivy (image CVEs)
-    └───────┬───────┘
+    │     SCAN      │  Bandit (SAST) + Trivy (image CVEs) — BLOQUANT
+    └───────┬───────┘  (échec du job si finding non documenté dans .trivyignore)
             │
             ▼
     ┌───────────────┐
@@ -203,7 +203,10 @@ code-keeper/
             │   ├── alb/
             │   ├── ecs-ec2/
             │   ├── network/
-            │   └── monitoring/
+            │   ├── monitoring/
+            │   └── poc-nginx/       # POC pré-ALB, désactivé (commenté dans environments/*)
+            ├── .trivyignore         # Exceptions documentées du scan IaC (trivy config)
+            ├── Makefile             # make scan-infra
             └── .gitlab-ci.yml
 ```
 
@@ -284,10 +287,12 @@ For each app repo (`inventory-app`, `billing-app`, `api-gateway`), push a change
 ### Infrastructure Pipeline (`cloud-design-infra`)
 
 ```
-init_staging ──► validate_staging ──► plan_staging ──► approve_staging ✋
+init_staging ──► validate_staging ──┐
+                                     ├──► scan_infra ──► plan_staging ──► approve_staging ✋
+init_production ──► validate_production ──┘   (une seule fois)
     ──► apply_staging + update-dns.sh
          │
-         └──► init_production ──► validate_production ──► plan_production
+         └──► plan_production
                   ──► approve_production ✋ ──► apply_production + update-dns.sh
 ```
 
@@ -295,6 +300,7 @@ init_staging ──► validate_staging ──► plan_staging ──► approve
 |-------|-----|-------------|
 | `init` | `init_staging` / `init_production` | `terraform init -reconfigure` — providers + S3 backend |
 | `validate` | `validate_staging` / `validate_production` | `terraform validate` + `fmt -check` |
+| `scan` | `scan_infra` | **`trivy config`** — scan IaC (misconfigurations Terraform), une seule fois pour les deux environnements. **Bloquant** : un finding HIGH/CRITICAL non listé dans `.trivyignore` fait échouer le pipeline avant tout `plan`/`apply` |
 | `plan` | `plan_staging` / `plan_production` | `terraform plan` — preview changes (no artifact stored) |
 | `apply_staging` | `approve_staging` ✋ | Manual gate before staging |
 | `apply_staging` | `apply_staging` | Fresh plan + apply + `update-dns.sh` |
@@ -316,8 +322,8 @@ build ──► test ──► scan ──► containerize
 |-------|------|-------------|
 | `build` | pip | Install dependencies, validate build |
 | `test` | pytest | Unit + integration tests |
-| `scan` | Bandit | SAST — Python security analysis (SQL injection, hardcoded secrets, insecure patterns) |
-| `containerize` | Docker + Trivy + ECR | Build image, scan for CVEs (HIGH/CRITICAL), push to AWS ECR with retry |
+| `scan` | Bandit | SAST — Python security analysis (SQL injection, hardcoded secrets, insecure patterns). **Bloquant** : le job échoue sur tout finding, un rapport JSON reste disponible en artifact |
+| `containerize` | Docker + Trivy + ECR | Build image, scan for CVEs (HIGH/CRITICAL) with `--ignorefile <service>/.trivyignore`, push to AWS ECR with retry. **Bloquant** — CVE non documentée = pipeline en échec avant push. Applique aux **6 images** (les 3 apps + `billing-database`, `inventory-database`, `rabbitmq` — ces trois dernières étaient buildées sans aucun scan jusqu'à l'audit du 2026-07-13) |
 
 **Runner**: docker (docker-in-docker, image: `docker:24.0.5`)
 
@@ -375,11 +381,18 @@ Only Maintainers can push to `main`. Force push is disabled. Developers can only
 - `gitlab-runner` system user runs with minimal OS permissions
 
 ### 4. Dependency Updates & Security Scanning
-- **Bandit** runs on every pipeline — flags Python security issues (B-level severity)
-- **Trivy** scans every Docker image for CVEs (HIGH and CRITICAL) before push to ECR
+- **Bandit** runs on every pipeline and **gates it** — a finding fails the job, it doesn't just get logged (fixed 2026-07-13: the `|| true` that let every finding through regardless of severity has been removed)
+- **Trivy** scans every Docker image for CVEs (HIGH and CRITICAL) before push to ECR, and **gates the pipeline** using a per-service `.trivyignore` (documented exceptions only, each with a justification and review date — no blanket bypass)
+- Trivy scanning now covers **all 6 images**, not just the 3 application images — `billing-database`, `inventory-database` and `rabbitmq` were being pushed to ECR with zero scanning before this audit
+- **Trivy `config`** also scans the Terraform IaC itself (`cloud-design-infra`) for misconfigurations, gated the same way, with its own documented `.trivyignore` — run via `make scan-infra` locally or as the `scan_infra` CI stage
 - Docker base images use pinned versions (`docker:24.0.5`, `python:3.11-slim`)
 - AWS provider pinned in Terraform (`~> 5.0`)
 - Pipeline uses `public.ecr.aws` mirror for Python images — avoids Docker Hub throttling and provides faster pulls from us-east-1
+
+### 5. Fail-closed, not fail-open
+A scanner that always exits 0 regardless of what it finds isn't security — it's a checkbox. Two concrete examples from this codebase where that distinction mattered:
+- **`billing-app` — `_mask_url()`**: this helper exists specifically to keep RabbitMQ credentials out of logs. The original version returned the *raw, unmasked* URL if parsing failed — meaning a parsing bug would leak the password it was designed to hide. Bandit flagged the bare `try/except: pass` (B110); the actual fix was to return a generic placeholder on failure instead of silencing the warning with `# nosec`.
+- **`poc-nginx` module (`cloud-design-infra`)**: SSH ingress was hardcoded to `0.0.0.0/0`. The module is currently commented out in both environments, so it isn't a live risk — but rather than leave it as a trap for whoever re-enables it later, the CIDR is now a required variable (`ssh_allowed_cidr`, no default), forcing an explicit IP at the point of use.
 
 ---
 
@@ -413,6 +426,12 @@ Application pipelines need isolated, reproducible environments. Each job gets a 
 
 ### Why a fresh plan in each apply job?
 Instead of passing a `tfplan` artifact between jobs, each `apply` job generates a fresh plan immediately before applying. This prevents "Saved plan is stale" errors when a previous pipeline run partially created resources and modified the Terraform state.
+
+### Why gate on scan results instead of report-only?
+The original pipelines ran Bandit and Trivy but always exited 0 (`|| true`), so a pipeline could go green with known HIGH/CRITICAL CVEs or SAST findings sitting in the logs, unread. A scan that can't fail a build isn't a control, it's documentation nobody is forced to look at. Gating means real findings block the merge/deploy path — and the `.trivyignore` files are the pressure valve for legitimate exceptions, each requiring a written justification and a review date rather than a silent bypass.
+
+### Why fix `_mask_url()` instead of `# nosec`-ing the Bandit finding?
+Bandit's B110 (`try/except: pass`) is often noise, but here it wasn't: the except branch fell through to returning the raw, unmasked URL — the one thing this function exists to prevent from reaching the logs. Suppressing the warning would have hidden a real fail-open bug, not a style nag. When a scanner finding turns out to point at an actual security issue instead of a stylistic one, the fix is to fix it, not to silence the tool that found it.
 
 ---
 
@@ -553,3 +572,21 @@ All repositories accessible at: `http://192.168.56.11`
 - **Seynabou Niang** — [sniang]
 
 *Zone01 — DevOps Project*
+
+---
+
+## Changelog
+
+### v1.0.1 (2026-07-13) — Security hardening
+- Replaced `api-gateway`, `billing-app`, `inventory-app` source with hardened Dockerfiles (Flask application factory, non-root users, multi-stage builds)
+- Removed `|| true` from Bandit and Trivy image scans in all 3 app pipelines — findings now fail the job instead of being silently logged
+- Added the Trivy image scan that was missing entirely on `billing-database`, `inventory-database`, and `rabbitmq` — these were pushed to ECR unscanned before
+- Added `.trivyignore` per service, each exception documented with a justification and review date
+- Added `scan_infra` stage to the `cloud-design-infra` pipeline (`trivy config`), gated, with its own `.trivyignore`
+- Added `Makefile` (`make scan-infra`) for local IaC scanning
+- Fixed a fail-open bug in `billing-app`'s `_mask_url()`: a parsing failure used to return the raw, unmasked RabbitMQ URL instead of a redacted placeholder
+- Hardened `poc-nginx` (currently unused/commented-out module): SSH CIDR is now a required variable instead of a hardcoded `0.0.0.0/0`
+- Infra (`cloud-design-infra` Terraform) was **not modified** beyond the above — no AWS account available to test changes against; anything requiring live validation is documented in `.trivyignore` as "not ignored, to fix" rather than applied blind
+
+### v1.0.0 — Initial release
+Architecture as described throughout this README before the changes above.

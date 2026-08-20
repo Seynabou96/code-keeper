@@ -36,3 +36,13 @@ variable "role" {
   type        = string
   default     = "reverse-proxy"
 }
+
+variable "ssh_allowed_cidr" {
+  description = <<-EOT
+    IP publique admin autorisée en SSH sur ce POC, format CIDR /32
+    obligatoire (ex: "203.0.113.42/32"). Jamais 0.0.0.0/0 — trouver
+    son IP publique actuelle : `curl -s ifconfig.me`. Pas de défaut
+    volontairement pour forcer une valeur explicite à chaque usage.
+  EOT
+  type        = string
+}

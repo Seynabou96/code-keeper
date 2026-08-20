@@ -47,7 +47,7 @@ test_app:
   script:
     - pip install --upgrade pip
     - pip install -r app/requirements.txt pytest
-    - pytest tests/ -v
+    - pytest app/tests/ -v
   needs: ["build_app"]
   rules:
     - if: '$CI_COMMIT_BRANCH == "main" && $CI_COMMIT_REF_PROTECTED == "true"'
@@ -57,8 +57,14 @@ scan_bandit:
   image: public.ecr.aws/docker/library/python:3.11-slim
   script:
     - pip install bandit
+    # Rapport JSON toujours généré (même si bandit trouve des issues) pour
+    # garder une trace exploitable en artifact, peu importe l'issue du job.
     - bandit -r app/ -f json -o bandit-report.json || true
-    - bandit -r app/ || true
+    # Ligne qui gate réellement le pipeline : PAS de || true ici.
+    # Un finding bandit (SQL injection, secret hardcodé, pattern non
+    # sécurisé...) doit faire échouer le build, pas juste s'afficher
+    # dans les logs pendant que le pipeline continue tranquillement.
+    - bandit -r app/
   artifacts:
     paths:
       - bandit-report.json
@@ -95,7 +101,10 @@ containerize_api_gateway_app:
       done
     - docker build -t api-gateway-app:${IMAGE_TAG} app/
     - curl -sfL https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/install.sh | sh -s -- -b /usr/local/bin
-    - trivy image --exit-code 0 --severity HIGH,CRITICAL api-gateway-app:${IMAGE_TAG} || true
+    # exit-code 1 (pas 0) : une CVE HIGH/CRITICAL non documentée dans
+    # app/.trivyignore fait échouer le job — c'est le but d'un scan
+    # DevSecOps, pas un rapport qu'on ignore et qui laisse passer l'image.
+    - trivy image --exit-code 1 --severity HIGH,CRITICAL --ignorefile app/.trivyignore api-gateway-app:${IMAGE_TAG}
     - docker tag api-gateway-app:${IMAGE_TAG} ${ECR_BASE}/api-gateway-app:${IMAGE_TAG}
     - docker tag api-gateway-app:${IMAGE_TAG} ${ECR_BASE}/api-gateway-app:latest
     - |

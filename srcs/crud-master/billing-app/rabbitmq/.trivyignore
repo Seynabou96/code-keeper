@@ -1,0 +1,62 @@
+# =============================================================================
+# .trivyignore — exceptions de scan Trivy pour rabbitMQ
+#
+# Voir srcs/inventory-app/.trivyignore pour le contexte complet et la
+# règle de discipline (justification + date de revue obligatoires).
+#
+# Contenu basé sur un scan réel complet (31 CVE, 28 HIGH + 3 CRITICAL),
+# pas une estimation — voir date de revue ci-dessous pour la traçabilité.
+#
+# Usage :
+#   trivy image --exit-code 1 --severity HIGH,CRITICAL --ignorefile .trivyignore rabbit-queue
+# =============================================================================
+
+# --- libexpat1 ---
+# Dépendance système de parsing XML, jamais invoquée par notre code
+# (RabbitMQ/Erlang ne dépend pas de libexpat pour son propre
+# fonctionnement — paquet présent comme dépendance transitive Debian).
+# CVE-2025-59375 will_not_fix côté Debian, CVE-2026-25210 et
+# CVE-2026-45186 affected sans fix disponible à ce jour.
+# revu 2026-06-25
+CVE-2025-59375
+CVE-2026-25210
+CVE-2026-45186
+
+# --- libpython3.11-minimal / libpython3.11-stdlib / python3.11 / python3.11-minimal ---
+# RabbitMQ lui-même n'a aucune dépendance Python — ces paquets sont
+# présents comme dépendance transitive de l'image de base Debian
+# (probablement tirés par un outil de build ou un script système). CVE
+# sur cpython/python-markdown, toutes affected côté Debian bookworm à
+# ce jour, sans fix disponible.
+# revu 2026-06-25
+CVE-2025-69534
+CVE-2026-3644
+CVE-2026-4224
+CVE-2026-6100
+CVE-2026-7210
+
+# --- libsqlite3-0 ---
+# Dépendance transitive système, jamais utilisée par RabbitMQ (qui
+# stocke son état dans Mnesia, pas SQLite). CVE-2025-7458 (CRITICAL,
+# integer overflow) et CVE-2026-11822/11824 affected/fix_deferred côté
+# Debian.
+# revu 2026-06-25
+CVE-2025-7458
+CVE-2026-11822
+CVE-2026-11824
+
+# --- perl-base ---
+# Dépendance transitive système Debian (pas tirée par
+# postgresql-contrib ici, contrairement à inventory-database/
+# billing-database avant correction — perl-base fait partie du système
+# de base Debian minimal, indépendamment de RabbitMQ). CVE-2026-42496
+# (CRITICAL, path traversal perl-archive-tar) et les CVE perl-Archive-
+# Tar/perl-IO-Compress associées, affected/fix_deferred côté Debian,
+# jamais invoquées par notre code (aucun script Perl exécuté).
+# revu 2026-06-25
+CVE-2026-42496
+CVE-2026-8376
+CVE-2026-42497
+CVE-2026-48962
+CVE-2026-9538
+

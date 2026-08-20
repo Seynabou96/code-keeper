@@ -1,6 +1,7 @@
 stages:
   - init
   - validate
+  - scan
   - plan
   - apply_staging
   - approve_production
@@ -50,7 +51,7 @@ plan_staging:
     - cd ${TF_ROOT}/staging
     - terraform init -input=false -reconfigure
     - terraform plan -input=false -var-file=staging.tfvars
-  needs: ["validate_staging"]
+  needs: ["validate_staging", "scan_infra"]
   rules:
     - if: '$CI_COMMIT_BRANCH == "main" && $CI_COMMIT_REF_PROTECTED == "true"'
 
@@ -101,13 +102,33 @@ validate_production:
   rules:
     - if: '$CI_COMMIT_BRANCH == "main" && $CI_COMMIT_REF_PROTECTED == "true"'
 
+# ============================================================
+# SCAN — sécurité IaC (une seule fois, sur tout le module, pas
+# dupliqué par environnement puisque le code Terraform scanné est
+# le même pour staging et production)
+# ============================================================
+
+scan_infra:
+  stage: scan
+  image: public.ecr.aws/docker/library/python:3.11-slim
+  before_script: []
+  script:
+    - apt-get update && apt-get install -y --no-install-recommends curl && rm -rf /var/lib/apt/lists/*
+    - curl -sfL https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/install.sh | sh -s -- -b /usr/local/bin
+    # exit-code 1 : un finding HIGH/CRITICAL non documenté dans .trivyignore
+    # fait échouer le pipeline avant même de lancer terraform plan/apply.
+    - trivy config --severity HIGH,CRITICAL --exit-code 1 --ignorefile .trivyignore .
+  needs: ["validate_staging", "validate_production"]
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "main" && $CI_COMMIT_REF_PROTECTED == "true"'
+
 plan_production:
   stage: plan
   script:
     - cd ${TF_ROOT}/production
     - terraform init -input=false -reconfigure
     - terraform plan -input=false -var-file=production.tfvars
-  needs: ["validate_production"]
+  needs: ["validate_production", "scan_infra"]
   rules:
     - if: '$CI_COMMIT_BRANCH == "main" && $CI_COMMIT_REF_PROTECTED == "true"'
 
